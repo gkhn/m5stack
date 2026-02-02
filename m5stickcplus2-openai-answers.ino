@@ -31,10 +31,20 @@ String response = TEXT_IDLE;
 static unsigned long responseShownAtMs = 0;
 static bool idleScreenShown = true;
 static unsigned long lastRedrawMs = 0;
+static unsigned long lastButtonMs = 0;
+static bool screenOff = false;
+static unsigned long lastActivityMs = 0;
+
+static const unsigned long SCREEN_OFF_MS = 120000;
+static const uint8_t SCREEN_BRIGHTNESS = 128;
+static const unsigned long WIFI_IDLE_MS = 600000;
+static const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;
 
 // Forward declarations
 void drawBatteryOverlay(M5Canvas &canvas);
 void drawWifiStatus(M5Canvas &canvas);
+bool ensureWiFiConnected();
+void disconnectWiFiIfIdle();
 
 static String normalizeDisplayText(const String &text) {
   String out = text;
@@ -178,6 +188,28 @@ void drawWifiStatus(M5Canvas &canvas) {
 
   // center dot
   if (bars >= 1) canvas.fillCircle(cx, cy, 1, color);
+}
+
+bool ensureWiFiConnected() {
+  if (WiFi.status() == WL_CONNECTED) return true;
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - start) < WIFI_CONNECT_TIMEOUT_MS) {
+    delay(200);
+  }
+
+  return WiFi.status() == WL_CONNECTED;
+}
+
+void disconnectWiFiIfIdle() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if ((millis() - lastActivityMs) < WIFI_IDLE_MS) return;
+
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
 }
 
 void drawProgress(int seconds) {
@@ -490,27 +522,51 @@ String wordWrap(const String &text, int maxChars) {
   return result;
 }
 
-// Read battery and convert to percent (best-effort for M5 devices)
-int getBatteryPercent() {
-  // M5 API kullan
+// Read battery percent directly from M5 API (0..100 or -1 if unknown)
+int getBatteryPercentRaw() {
   int level = M5.Power.getBatteryLevel();
   if (level >= 0 && level <= 100) return level;
+  return -1;
+}
 
-  // Fallback to voltage-based estimate
-  float v = M5.Power.getBatteryVoltage();
-  if (v > 20.0) v /= 1000.0; // some builds return mV
+// Smooth + rate-limit battery to avoid jitter
+int getBatteryPercentStable() {
+  static int filtered = -1;
+  static int shown = -1;
+  static unsigned long lastUpdateMs = 0;
+  static unsigned long lastChangeMs = 0;
 
-  // Map 3.0V -> 0% and 4.2V -> 100%
-  if (v <= 0.0) return -1;
-  int pct = (int)((v - 3.0) / (4.2 - 3.0) * 100.0);
-  if (pct < 0) pct = 0;
-  if (pct > 100) pct = 100;
-  return pct;
+  unsigned long now = millis();
+  if (shown >= 0 && (now - lastUpdateMs) < 1000) {
+    return shown;
+  }
+  lastUpdateMs = now;
+
+  int raw = getBatteryPercentRaw();
+  if (raw < 0) return -1;
+
+  if (filtered < 0) {
+    filtered = raw;
+  } else {
+    filtered = (filtered * 3 + raw) / 4; // light smoothing
+  }
+
+  const int step = 1;
+  int quantized = ((filtered + step / 2) / step) * step;
+
+  if (shown < 0) shown = quantized;
+  if (abs(quantized - shown) >= 2 || (now - lastChangeMs) >= 30000) {
+    shown = quantized;
+    lastChangeMs = now;
+  }
+
+  return shown;
 }
 
 // Draw small battery icon + percentage on the given canvas (top-right)
 void drawBatteryOverlay(M5Canvas &canvas) {
-  int pct = getBatteryPercent();
+  int pct = getBatteryPercentStable();
+  bool charging = (M5.Power.isCharging() == M5.Power.is_charging_t::is_charging);
 
   int bw = 34; // battery box width
   int bh = 14; // battery box height
@@ -536,6 +592,15 @@ void drawBatteryOverlay(M5Canvas &canvas) {
     canvas.setTextColor(TFT_WHITE);
     canvas.drawString("??%", bx - 6, by + bh/2);
   }
+
+  if (charging) {
+    int cx = bx + bw / 2 - 1;
+    int cy = by + bh / 2 - 1;
+    uint16_t bolt = TFT_WHITE;
+    canvas.drawLine(cx - 2, cy - 4, cx + 1, cy - 1, bolt);
+    canvas.drawLine(cx + 1, cy - 1, cx - 1, cy + 1, bolt);
+    canvas.drawLine(cx - 1, cy + 1, cx + 2, cy + 4, bolt);
+  }
 }
 
 void setup() {
@@ -549,32 +614,70 @@ void setup() {
   auto cfg = M5.config();
   M5.begin(cfg);
   M5.Display.setRotation(1);
+  M5.Display.setBrightness(SCREEN_BRIGHTNESS);
 
   drawScreen(TEXT_CONNECTING);
 
   Serial.print("Connecting to WiFi: ");
   Serial.println(WIFI_SSID);
-  
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.print(".");
+  if (ensureWiFiConnected()) {
+    Serial.println("\nWiFi connected!");
+    Serial.print("IP address: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("\nWiFi connect failed");
   }
-  
-  Serial.println("\nWiFi connected!");
-  Serial.print("IP address: ");
-  Serial.println(WiFi.localIP());
   Serial.printf("Free heap: %d bytes\n", ESP.getFreeHeap());
 
   drawScreen(TEXT_IDLE);
   idleScreenShown = true;
+  lastButtonMs = millis();
+  lastActivityMs = lastButtonMs;
   Serial.println("\nReady! Press button A to ask a question.\n");
 }
 
 void loop() {
   M5.update();
+  bool aPressed = M5.BtnA.wasPressed();
+  bool bPressed = M5.BtnB.wasPressed();
+  bool pwrPressed = M5.BtnPWR.wasPressed();
+  bool anyPressed = aPressed || bPressed || pwrPressed;
+  if (anyPressed) {
+    lastButtonMs = millis();
+    lastActivityMs = lastButtonMs;
+    if (screenOff) {
+      screenOff = false;
+      M5.Display.setBrightness(SCREEN_BRIGHTNESS);
+      if (idleScreenShown) {
+        drawScreen(TEXT_IDLE);
+      } else if (responseShownAtMs > 0) {
+        drawScreen(response);
+      }
+    }
+    if (WiFi.status() != WL_CONNECTED) {
+      drawScreen(TEXT_CONNECTING);
+      ensureWiFiConnected();
+      if (idleScreenShown) {
+        drawScreen(TEXT_IDLE);
+      } else if (responseShownAtMs > 0) {
+        drawScreen(response);
+      }
+    }
+  }
 
-  if (M5.BtnA.wasPressed()) {
+  if (!screenOff && (millis() - lastButtonMs) >= SCREEN_OFF_MS) {
+    screenOff = true;
+    M5.Display.setBrightness(0);
+  }
+
+  disconnectWiFiIfIdle();
+
+  if (screenOff) {
+    delay(20);
+    return;
+  }
+
+  if (aPressed) {
     Serial.println("\n*** BUTTON A PRESSED ***");
     Serial.println("Holding button to record... Release to stop.\n");
     Serial.printf("Free heap before recording: %d bytes\n", ESP.getFreeHeap());
@@ -587,6 +690,15 @@ void loop() {
     }
 
     Serial.printf("Free heap after recording: %d bytes\n", ESP.getFreeHeap());
+
+    drawScreen(TEXT_CONNECTING);
+    if (!ensureWiFiConnected()) {
+      drawScreen("WiFi error");
+      delay(2000);
+      drawScreen(TEXT_IDLE);
+      return;
+    }
+    lastActivityMs = millis();
 
     drawScreen(TEXT_TRANSCRIBING);
     String question = transcribeAudio();
@@ -601,6 +713,7 @@ void loop() {
 
     drawScreen(TEXT_THINKING);
     String answer = askGPT(question);
+    lastActivityMs = millis();
     
     response = wordWrap(answer, 25);
     Serial.println("Final display text:");
